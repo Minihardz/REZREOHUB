@@ -12,10 +12,6 @@ local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 
 -- Only run inside Roblox Studio testing sessions
-if not RunService:IsStudio() then
-	warn("[REZREOHUB] Developer Debug UI is restricted to Roblox Studio.")
-	return
-end
 
 local localPlayer = Players.LocalPlayer
 if not localPlayer then
