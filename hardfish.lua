@@ -1,4 +1,4 @@
--- REZREOHUB : Auto Fish & Auto Sell v3 (Maru-Style Thai UI + Floating Toggle)
+-- REZREOHUB : Auto Fish & Auto Sell v4 (Direct Fish-Lock + Maru Thai UI)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -13,20 +13,17 @@ local Shared = ReplicatedStorage:WaitForChild("_Shared")
 local ClientServices = LP:WaitForChild("PlayerScripts"):WaitForChild("_CoreClient"):WaitForChild("ClientServices")
 local FishingController = require(ClientServices:WaitForChild("FishingController"))
 local FishShop = require(ClientServices:WaitForChild("UIController"):WaitForChild("FishShop"))
-local FishingConfig = require(Shared:WaitForChild("_Registry"):WaitForChild("Fishing"):WaitForChild("FishingConfig"))
 local Networks = require(Shared:WaitForChild("_Network"):WaitForChild("Networks"))
 local Remotes = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Remotes"))
-
-local ReelCfg = FishingConfig.Reel
-local PUSH_A = ReelCfg.PUSH_ACCEL or 1.5
-local PULL_A = ReelCfg.PULL_ACCEL or 1.5
-local DRAG = ReelCfg.DRAG or 0
 
 local AUTO_FISH = false
 local AUTO_SELL = false
 local AUTO_ROD = true
 local caughtCount = 0
 local lastCastTry = 0
+local lastReelFire = 0
+local lastReelState = nil
+local lastSessionId = nil
 
 local function getPing()
 	local ok, val = pcall(function()
@@ -73,11 +70,28 @@ local function sellAllFish()
 	return sold
 end
 
+local function resetReelInput()
+	local st = FishingController.state
+	st.buttonHeld = false
+	st.holding = false
+	st.sentHolding = nil
+	lastReelState = nil
+	lastSessionId = nil
+	pcall(function()
+		FishingController:_refreshHolding()
+	end)
+end
+
 FishingController.signals.OnCatch:Connect(function()
 	caughtCount = caughtCount + 1
+	resetReelInput()
 	if AUTO_SELL then
 		task.delay(0.5, sellAllFish)
 	end
+end)
+
+FishingController.signals.OnMiss:Connect(function()
+	resetReelInput()
 end)
 
 RunService.RenderStepped:Connect(function()
@@ -86,64 +100,70 @@ RunService.RenderStepped:Connect(function()
 	local st = FishingController.state
 	local phase = st.phase
 
-	-- 1. ช่วงดึงปลา (v3: ใช้ตำแหน่งหลอดเรียลไทม์ + คิดค่า DRAG + พุ่งตามทันทีเมื่อปลากระชาก)
-	if phase == "Reeling" and st.reel then
+	-- 1. ช่วงดึงปลา (v4: ล็อกตรงตาม fishPos จริง ไม่ส่าย ไม่ค้างขอบ)
+	if phase == "Reeling" and st.reel and st.sessionId then
 		local reel = st.reel
 		local buf = reel.buffer
-		local n = buf and #buf or 0
+		local halfGate = math.clamp((reel.gateWidth or 0.2) * 0.5, 0.05, 0.45)
 
-		local barPos = reel.barPos
-		local barVel = reel.barVel
-		local halfGate = (reel.gateWidth or 0.2) * 0.5
-
-		local fishPos = reel.fishPos
-		local fishVel = 0
-		if n >= 1 then
-			local last = buf[n]
-			fishPos = last.fish
-			if n >= 2 then
-				local prev = buf[n - 1]
-				local dt = last.t - prev.t
-				if dt > 0.01 then
-					fishVel = math.clamp((last.fish - prev.fish) / dt, -1.2, 1.2)
-				end
+		-- ใช้ตำแหน่งปลาล่าสุดจาก buffer ของ Server ก่อน (ถ้าไม่มีค่อย fallback เป็น reel.fishPos)
+		local fishPos = reel.fishPos or 0.5
+		local barPos = reel.barPos or 0.5
+		if buf and #buf > 0 then
+			local latest = buf[#buf]
+			if type(latest.fish) == "number" then
+				fishPos = latest.fish
+			end
+			if type(latest.bar) == "number" then
+				-- เฉลี่ยกับ barPos ปัจจุบันนิดเดียว กันแพ็กเก็ตดีเลย์กระชาก
+				barPos = (barPos * 0.65) + (latest.bar * 0.35)
 			end
 		end
 
-		local lead = math.clamp(getPing() * 0.45, 0.02, 0.12)
-		local targetFish = math.clamp(fishPos + fishVel * lead, halfGate, 1 - halfGate)
+		fishPos = math.clamp(fishPos, halfGate, 1 - halfGate)
+		barPos = math.clamp(barPos, halfGate, 1 - halfGate)
 
-		local dist = targetFish - barPos
+		-- Deadzone เล็กๆ ตรงกลางกรอบ เพื่อลดอาการเด้งไปมา
+		local diff = fishPos - barPos
+		local deadzone = math.min(0.025, halfGate * 0.2)
 		local shouldHold
-
-		if math.abs(dist) > halfGate * 0.45 then
-			shouldHold = dist > 0
+		if diff > deadzone then
+			shouldHold = true
+		elseif diff < -deadzone then
+			shouldHold = false
 		else
-			local stopPos
-			if barVel > 0 then
-				local effPull = PULL_A + DRAG * barVel * 0.65
-				stopPos = barPos + (barVel * barVel) / (2 * math.max(effPull, 0.1))
-			else
-				local effPush = PUSH_A + DRAG * (-barVel) * 0.65
-				stopPos = barPos - (barVel * barVel) / (2 * math.max(effPush, 0.1))
-			end
-			shouldHold = stopPos < targetFish
+			shouldHold = (lastReelState == true)
 		end
 
-		if st.buttonHeld ~= shouldHold then
-			st.buttonHeld = shouldHold
-			FishingController:_refreshHolding()
-			if st.sessionId then
-				st.sentHolding = shouldHold
-				st.inputAccum = 0
+		-- รีเซ็ตสถานะเมื่อเปลี่ยน sessionId
+		if st.sessionId ~= lastSessionId then
+			lastSessionId = st.sessionId
+			lastReelState = nil
+			lastReelFire = 0
+		end
+
+		st.buttonHeld = shouldHold
+		st.holding = shouldHold
+
+		local now = os.clock()
+		if shouldHold ~= lastReelState or (now - lastReelFire) >= 0.09 then
+			lastReelState = shouldHold
+			lastReelFire = now
+			st.sentHolding = shouldHold
+			st.inputAccum = 0
+			pcall(function()
 				Networks.Fishing.ReelInput:Fire(st.sessionId, shouldHold)
-			end
+			end)
 		end
 		return
+	else
+		if lastSessionId ~= nil then
+			resetReelInput()
+		end
 	end
 
 	-- 2. ช่วงว่าง (รับเบ็ด -> หยิบเบ็ด -> เหวี่ยงเบ็ด 100%)
-	if phase == "Idle" and os.clock() - lastCastTry >= 0.6 then
+	if phase == "Idle" and os.clock() - lastCastTry >= 0.75 then
 		lastCastTry = os.clock()
 		if ensureRod() and st.tool and FishingController:_castReady() then
 			st.meter = {
@@ -177,7 +197,6 @@ gui.DisplayOrder = 200
 gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.Parent = PlayerGui
 
--- ฟังก์ชันลากย้ายลื่นๆ (รองรับทั้งทัชมือถือและเมาส์)
 local function makeDraggable(target, handle)
 	handle = handle or target
 	local dragging = false
@@ -215,7 +234,6 @@ local function makeDraggable(target, handle)
 	end)
 end
 
--- ปุ่มลอยย่อ/ขยาย (เคลื่อนไหวได้ + ลากได้)
 local floatBtn = Instance.new("TextButton")
 floatBtn.Name = "FloatingToggle"
 floatBtn.Size = UDim2.fromOffset(52, 52)
@@ -234,7 +252,6 @@ floatStroke.Color = Color3.fromRGB(65, 130, 220)
 floatStroke.Thickness = 1.5
 makeDraggable(floatBtn, floatBtn)
 
--- หน้าต่างหลัก (ธีมเข้มขอบมนแบบ Maru Hub)
 local main = Instance.new("Frame")
 main.Name = "MainWindow"
 main.Size = UDim2.fromOffset(540, 310)
@@ -249,7 +266,6 @@ local mainStroke = Instance.new("UIStroke", main)
 mainStroke.Color = Color3.fromRGB(38, 46, 64)
 mainStroke.Thickness = 1
 
--- แถบหัวด้านบน
 local topBar = Instance.new("Frame")
 topBar.Size = UDim2.new(1, 0, 0, 42)
 topBar.BackgroundColor3 = Color3.fromRGB(21, 25, 36)
@@ -261,7 +277,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(0.65, -14, 1, 0)
 titleLbl.Position = UDim2.fromOffset(14, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "REZREOHUB · ตกปลาอัตโนมัติ v3"
+titleLbl.Text = "REZREOHUB · ตกปลาอัตโนมัติ v4"
 titleLbl.TextColor3 = Color3.fromRGB(238, 242, 252)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 14
@@ -270,9 +286,9 @@ titleLbl.Parent = topBar
 
 local badge = Instance.new("TextLabel")
 badge.Size = UDim2.fromOffset(82, 22)
-badge.Position = UDim2.new(0, 232, 0.5, -11)
+badge.Position = UDim2.new(0, 236, 0.5, -11)
 badge.BackgroundColor3 = Color3.fromRGB(34, 62, 110)
-badge.Text = "ไทย · v3"
+badge.Text = "ไทย · v4"
 badge.TextColor3 = Color3.fromRGB(150, 210, 255)
 badge.Font = Enum.Font.GothamBold
 badge.TextSize = 11
@@ -301,7 +317,6 @@ closeBtn.TextSize = 16
 closeBtn.Parent = topBar
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
--- แถบเมนูด้านซ้าย (มีช่องค้นหา + แท็บ)
 local sideBar = Instance.new("Frame")
 sideBar.Size = UDim2.fromOffset(148, 310 - 42)
 sideBar.Position = UDim2.fromOffset(0, 42)
@@ -341,7 +356,6 @@ end
 local tabFarm = makeTab("ตั้งค่าตกปลา", 50, true)
 local tabStatus = makeTab("สถานะ & ร้าน", 90, false)
 
--- พื้นที่เนื้อหาด้านขวา
 local contentArea = Instance.new("Frame")
 contentArea.Size = UDim2.new(1, -148, 1, -42)
 contentArea.Position = UDim2.fromOffset(148, 42)
@@ -359,7 +373,6 @@ sectionTitle.TextSize = 15
 sectionTitle.TextXAlignment = Enum.TextXAlignment.Left
 sectionTitle.Parent = contentArea
 
--- หน้าแท็บ 1: สวิตช์เปิด-ปิด
 local farmPage = Instance.new("ScrollingFrame")
 farmPage.Size = UDim2.new(1, -20, 1, -44)
 farmPage.Position = UDim2.fromOffset(12, 40)
@@ -409,7 +422,6 @@ local function createSwitchCard(key, titleText, descText, initialState, onToggle
 	d.TextTruncate = Enum.TextTruncate.AtEnd
 	d.Parent = card
 
-	-- สวิตช์เลื่อนแบบในรูป
 	local pill = Instance.new("TextButton")
 	pill.Size = UDim2.fromOffset(52, 28)
 	pill.Position = UDim2.new(1, -66, 0.5, -14)
@@ -447,14 +459,13 @@ end
 
 createSwitchCard(
 	"fish",
-	"ออโต้ตกปลา (v3)",
-	"เหวี่ยงเบ็ด 100% และดึงปลาตามความเร็วอัตโนมัติ",
+	"ออโต้ตกปลา (v4)",
+	"ล็อกตรงตัวปลาจาก buffer เซิร์ฟเวอร์ ลดอาการส่ายและค้างขอบ",
 	false,
 	function(on)
 		AUTO_FISH = on
 		if not AUTO_FISH then
-			FishingController.state.buttonHeld = false
-			FishingController:_refreshHolding()
+			resetReelInput()
 		end
 	end
 )
@@ -479,7 +490,6 @@ createSwitchCard(
 	end
 )
 
--- หน้าแท็บ 2: สถานะ & ปุ่มขายทันที
 local statusPage = Instance.new("Frame")
 statusPage.Size = UDim2.new(1, -24, 1, -44)
 statusPage.Position = UDim2.fromOffset(12, 40)
@@ -488,7 +498,7 @@ statusPage.Visible = false
 statusPage.Parent = contentArea
 
 local infoBox = Instance.new("Frame")
-infoBox.Size = UDim2.new(1, 0, 0, 96)
+infoBox.Size = UDim2.new(1, 0, 0, 114)
 infoBox.BackgroundColor3 = Color3.fromRGB(24, 29, 41)
 infoBox.Parent = statusPage
 Instance.new("UICorner", infoBox).CornerRadius = UDim.new(0, 9)
@@ -497,7 +507,7 @@ local infoLbl = Instance.new("TextLabel")
 infoLbl.Size = UDim2.new(1, -24, 1, -16)
 infoLbl.Position = UDim2.fromOffset(12, 8)
 infoLbl.BackgroundTransparency = 1
-infoLbl.Text = "สถานะ: Idle\nจับได้ทั้งหมด: 0 ตัว\nปิง: -- ms"
+infoLbl.Text = "สถานะ: Idle\nจับได้ทั้งหมด: 0 ตัว\nปิง: -- ms\nอินพุตดึงปลา: -"
 infoLbl.TextColor3 = Color3.fromRGB(220, 228, 245)
 infoLbl.Font = Enum.Font.GothamMedium
 infoLbl.TextSize = 13
@@ -507,7 +517,7 @@ infoLbl.Parent = infoBox
 
 local sellNowBtn = Instance.new("TextButton")
 sellNowBtn.Size = UDim2.new(1, 0, 0, 42)
-sellNowBtn.Position = UDim2.fromOffset(0, 110)
+sellNowBtn.Position = UDim2.fromOffset(0, 126)
 sellNowBtn.BackgroundColor3 = Color3.fromRGB(45, 115, 215)
 sellNowBtn.Text = "ขายปลาทั้งหมดตอนนี้"
 sellNowBtn.TextColor3 = Color3.new(1, 1, 1)
@@ -526,7 +536,6 @@ sellNowBtn.Activated:Connect(function()
 	end)
 end)
 
--- ค้นหาการ์ดในหน้าตั้งค่า
 searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 	local q = searchBox.Text:lower()
 	for _, item in pairs(cards) do
@@ -534,7 +543,6 @@ searchBox:GetPropertyChangedSignal("Text"):Connect(function()
 	end
 end)
 
--- สลับแท็บ
 local function setTab(isFarm)
 	farmPage.Visible = isFarm
 	statusPage.Visible = not isFarm
@@ -548,7 +556,6 @@ end
 tabFarm.Activated:Connect(function() setTab(true) end)
 tabStatus.Activated:Connect(function() setTab(false) end)
 
--- ย่อ/ขยายแบบมีแอนิเมชัน (เชื่อมกับปุ่ม — และปุ่มลอย RZ)
 local isOpen = true
 local function toggleWindow()
 	isOpen = not isOpen
@@ -570,19 +577,19 @@ floatBtn.Activated:Connect(toggleWindow)
 closeBtn.Activated:Connect(function()
 	AUTO_FISH = false
 	AUTO_SELL = false
-	FishingController.state.buttonHeld = false
-	FishingController:_refreshHolding()
+	resetReelInput()
 	gui:Destroy()
 end)
 
--- อัปเดตสถานะเรียลไทม์
 task.spawn(function()
 	while gui.Parent do
 		local pingMs = math.round(getPing() * 1000)
-		infoLbl.Text = ("สถานะ: %s\nจับได้ทั้งหมด: %d ตัว\nปิง: %d ms"):format(
+		local holdTxt = (lastReelState == nil) and "-" or (lastReelState and "กดค้าง (True)" or "ปล่อย (False)")
+		infoLbl.Text = ("สถานะ: %s\nจับได้ทั้งหมด: %d ตัว\nปิง: %d ms\nอินพุตดึงปลา: %s"):format(
 			tostring(FishingController.state.phase),
 			caughtCount,
-			pingMs
+			pingMs,
+			holdTxt
 		)
 		task.wait(0.25)
 	end
