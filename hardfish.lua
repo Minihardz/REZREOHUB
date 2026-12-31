@@ -1,4 +1,4 @@
--- REZREOHUB : Auto Fish & Auto Sell v4 (Direct Fish-Lock + Maru Thai UI)
+-- REZREOHUB : Auto Fish & Auto Sell v5 (Gold Rod Priority + Maru Thai UI)
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -13,13 +13,22 @@ local Shared = ReplicatedStorage:WaitForChild("_Shared")
 local ClientServices = LP:WaitForChild("PlayerScripts"):WaitForChild("_CoreClient"):WaitForChild("ClientServices")
 local FishingController = require(ClientServices:WaitForChild("FishingController"))
 local FishShop = require(ClientServices:WaitForChild("UIController"):WaitForChild("FishShop"))
+local RodsRegistry = require(Shared:WaitForChild("_Registry"):WaitForChild("Fishing"):WaitForChild("Rods"))
 local Networks = require(Shared:WaitForChild("_Network"):WaitForChild("Networks"))
 local Remotes = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Remotes"))
+
+-- ตั้งค่าชื่อเบ็ด (รองรับทั้งชื่อตรงและ auto-detect คำว่า gold/ทอง)
+local ROD_CONFIG = {
+	NORMAL_NAME = "FishingRod",
+	GOLD_NAMES = { "GoldenFishingRod", "GoldFishingRod", "GoldRod", "GoldenRod" },
+	PREFER_GOLD = true,
+}
 
 local AUTO_FISH = false
 local AUTO_SELL = false
 local AUTO_ROD = true
 local caughtCount = 0
+local activeRodName = "-"
 local lastCastTry = 0
 local lastReelFire = 0
 local lastReelState = nil
@@ -32,27 +41,102 @@ local function getPing()
 	return (ok and type(val) == "number") and math.clamp(val, 0.02, 0.35) or 0.08
 end
 
+local function isGoldRodName(name)
+	if type(name) ~= "string" then return false end
+	local low = name:lower()
+	for _, g in ipairs(ROD_CONFIG.GOLD_NAMES) do
+		if name == g or low == g:lower() then
+			return true
+		end
+	end
+	if low:find("gold", 1, true) or name:find("ทอง", 1, true) then
+		local ok, isRod = pcall(function()
+			return RodsRegistry:IsRod(name)
+		end)
+		if ok and isRod then
+			return true
+		end
+	end
+	return false
+end
+
+local function findRodInContainers(wantGold)
+	local char = LP.Character
+	local bp = LP:FindFirstChildOfClass("Backpack")
+
+	local function scan(container)
+		if not container then return nil end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") then
+				local isGold = isGoldRodName(item.Name)
+				if wantGold and isGold then
+					return item
+				end
+				if not wantGold and (item.Name == ROD_CONFIG.NORMAL_NAME or (not isGold and (pcall(function() return RodsRegistry:IsRod(item.Name) end) and RodsRegistry:IsRod(item.Name)))) then
+					return item
+				end
+			end
+		end
+		return nil
+	end
+
+	return scan(char) or scan(bp)
+end
+
+local function unequipOtherRods(keepTool)
+	local char = LP.Character
+	local bp = LP:FindFirstChildOfClass("Backpack")
+	if not (char and bp) then return end
+
+	for _, item in ipairs(char:GetChildren()) do
+		if item:IsA("Tool") and item ~= keepTool then
+			local isRod = item.Name == ROD_CONFIG.NORMAL_NAME or isGoldRodName(item.Name) or (pcall(function() return RodsRegistry:IsRod(item.Name) end) and RodsRegistry:IsRod(item.Name))
+			if isRod then
+				item.Parent = bp
+			end
+		end
+	end
+end
+
 local function ensureRod()
 	local char = LP.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local bp = LP:FindFirstChildOfClass("Backpack")
 	if not (char and hum and bp) then return false end
 
-	local rod = char:FindFirstChild("FishingRod")
-	if rod then return true end
+	local chosenRod = nil
+	if ROD_CONFIG.PREFER_GOLD then
+		chosenRod = findRodInContainers(true)
+	end
+	if not chosenRod then
+		chosenRod = findRodInContainers(false)
+	end
 
-	rod = bp:FindFirstChild("FishingRod")
-	if not rod then
-		if AUTO_ROD then
-			pcall(function()
-				Remotes:getRemoteEvent("GearRemote"):FireServer("Fishing", "FishingRod")
-			end)
-		end
+	-- ถ้าไม่มีเบ็ดธรรมดาในตัว และเปิดออโต้รับเบ็ดฟรี ให้กดรับเบ็ดธรรมดา
+	if not chosenRod and AUTO_ROD then
+		pcall(function()
+			Remotes:getRemoteEvent("GearRemote"):FireServer("Fishing", ROD_CONFIG.NORMAL_NAME)
+		end)
+		activeRodName = "กำลังรับเบ็ด..."
 		return false
 	end
 
-	hum:EquipTool(rod)
-	return false
+	if not chosenRod then
+		activeRodName = "ไม่พบเบ็ด"
+		return false
+	end
+
+	-- เก็บเบ็ดอีกชนิดออกจากมือ ก่อนหยิบเบ็ดที่ต้องการ
+	unequipOtherRods(chosenRod)
+
+	if chosenRod.Parent ~= char then
+		activeRodName = (isGoldRodName(chosenRod.Name) and "ทอง: " or "ธรรมดา: ") .. chosenRod.Name
+		hum:EquipTool(chosenRod)
+		return false
+	end
+
+	activeRodName = (isGoldRodName(chosenRod.Name) and "ทอง: " or "ธรรมดา: ") .. chosenRod.Name
+	return true
 end
 
 local function sellAllFish()
@@ -100,13 +184,12 @@ RunService.RenderStepped:Connect(function()
 	local st = FishingController.state
 	local phase = st.phase
 
-	-- 1. ช่วงดึงปลา (v4: ล็อกตรงตาม fishPos จริง ไม่ส่าย ไม่ค้างขอบ)
+	-- 1. ช่วงดึงปลา
 	if phase == "Reeling" and st.reel and st.sessionId then
 		local reel = st.reel
 		local buf = reel.buffer
 		local halfGate = math.clamp((reel.gateWidth or 0.2) * 0.5, 0.05, 0.45)
 
-		-- ใช้ตำแหน่งปลาล่าสุดจาก buffer ของ Server ก่อน (ถ้าไม่มีค่อย fallback เป็น reel.fishPos)
 		local fishPos = reel.fishPos or 0.5
 		local barPos = reel.barPos or 0.5
 		if buf and #buf > 0 then
@@ -115,7 +198,6 @@ RunService.RenderStepped:Connect(function()
 				fishPos = latest.fish
 			end
 			if type(latest.bar) == "number" then
-				-- เฉลี่ยกับ barPos ปัจจุบันนิดเดียว กันแพ็กเก็ตดีเลย์กระชาก
 				barPos = (barPos * 0.65) + (latest.bar * 0.35)
 			end
 		end
@@ -123,7 +205,6 @@ RunService.RenderStepped:Connect(function()
 		fishPos = math.clamp(fishPos, halfGate, 1 - halfGate)
 		barPos = math.clamp(barPos, halfGate, 1 - halfGate)
 
-		-- Deadzone เล็กๆ ตรงกลางกรอบ เพื่อลดอาการเด้งไปมา
 		local diff = fishPos - barPos
 		local deadzone = math.min(0.025, halfGate * 0.2)
 		local shouldHold
@@ -135,7 +216,6 @@ RunService.RenderStepped:Connect(function()
 			shouldHold = (lastReelState == true)
 		end
 
-		-- รีเซ็ตสถานะเมื่อเปลี่ยน sessionId
 		if st.sessionId ~= lastSessionId then
 			lastSessionId = st.sessionId
 			lastReelState = nil
@@ -162,8 +242,8 @@ RunService.RenderStepped:Connect(function()
 		end
 	end
 
-	-- 2. ช่วงว่าง (รับเบ็ด -> หยิบเบ็ด -> เหวี่ยงเบ็ด 100%)
-	if phase == "Idle" and os.clock() - lastCastTry >= 0.75 then
+	-- 2. ช่วงว่าง: เช็กเบ็ดทองก่อน -> ไม่มีค่อยสลับเบ็ดธรรมดา -> เหวี่ยง 100%
+	if phase == "Idle" and os.clock() - lastCastTry >= 0.65 then
 		lastCastTry = os.clock()
 		if ensureRod() and st.tool and FishingController:_castReady() then
 			st.meter = {
@@ -254,8 +334,8 @@ makeDraggable(floatBtn, floatBtn)
 
 local main = Instance.new("Frame")
 main.Name = "MainWindow"
-main.Size = UDim2.fromOffset(540, 310)
-main.Position = UDim2.new(0.5, -270, 0.5, -155)
+main.Size = UDim2.fromOffset(540, 326)
+main.Position = UDim2.new(0.5, -270, 0.5, -163)
 main.BackgroundColor3 = Color3.fromRGB(16, 19, 27)
 main.BorderSizePixel = 0
 main.ClipsDescendants = true
@@ -277,7 +357,7 @@ local titleLbl = Instance.new("TextLabel")
 titleLbl.Size = UDim2.new(0.65, -14, 1, 0)
 titleLbl.Position = UDim2.fromOffset(14, 0)
 titleLbl.BackgroundTransparency = 1
-titleLbl.Text = "REZREOHUB · ตกปลาอัตโนมัติ v4"
+titleLbl.Text = "REZREOHUB · ตกปลาอัตโนมัติ v5"
 titleLbl.TextColor3 = Color3.fromRGB(238, 242, 252)
 titleLbl.Font = Enum.Font.GothamBold
 titleLbl.TextSize = 14
@@ -288,7 +368,7 @@ local badge = Instance.new("TextLabel")
 badge.Size = UDim2.fromOffset(82, 22)
 badge.Position = UDim2.new(0, 236, 0.5, -11)
 badge.BackgroundColor3 = Color3.fromRGB(34, 62, 110)
-badge.Text = "ไทย · v4"
+badge.Text = "ไทย · v5"
 badge.TextColor3 = Color3.fromRGB(150, 210, 255)
 badge.Font = Enum.Font.GothamBold
 badge.TextSize = 11
@@ -318,7 +398,7 @@ closeBtn.Parent = topBar
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
 local sideBar = Instance.new("Frame")
-sideBar.Size = UDim2.fromOffset(148, 310 - 42)
+sideBar.Size = UDim2.fromOffset(148, 326 - 42)
 sideBar.Position = UDim2.fromOffset(0, 42)
 sideBar.BackgroundColor3 = Color3.fromRGB(19, 23, 33)
 sideBar.BorderSizePixel = 0
@@ -384,12 +464,12 @@ farmPage.AutomaticCanvasSize = Enum.AutomaticSize.Y
 farmPage.Parent = contentArea
 
 local farmLayout = Instance.new("UIListLayout", farmPage)
-farmLayout.Padding = UDim.new(0, 8)
+farmLayout.Padding = UDim.new(0, 7)
 
 local cards = {}
 local function createSwitchCard(key, titleText, descText, initialState, onToggle)
 	local card = Instance.new("Frame")
-	card.Size = UDim2.new(1, -6, 0, 58)
+	card.Size = UDim2.new(1, -6, 0, 56)
 	card.BackgroundColor3 = Color3.fromRGB(24, 29, 41)
 	card.BorderSizePixel = 0
 	card.Parent = farmPage
@@ -401,7 +481,7 @@ local function createSwitchCard(key, titleText, descText, initialState, onToggle
 
 	local t = Instance.new("TextLabel")
 	t.Size = UDim2.new(1, -86, 0, 22)
-	t.Position = UDim2.fromOffset(12, 8)
+	t.Position = UDim2.fromOffset(12, 7)
 	t.BackgroundTransparency = 1
 	t.Text = titleText
 	t.TextColor3 = Color3.fromRGB(235, 240, 250)
@@ -412,7 +492,7 @@ local function createSwitchCard(key, titleText, descText, initialState, onToggle
 
 	local d = Instance.new("TextLabel")
 	d.Size = UDim2.new(1, -86, 0, 18)
-	d.Position = UDim2.fromOffset(12, 30)
+	d.Position = UDim2.fromOffset(12, 29)
 	d.BackgroundTransparency = 1
 	d.Text = descText
 	d.TextColor3 = Color3.fromRGB(130, 142, 166)
@@ -459,14 +539,24 @@ end
 
 createSwitchCard(
 	"fish",
-	"ออโต้ตกปลา (v4)",
-	"ล็อกตรงตัวปลาจาก buffer เซิร์ฟเวอร์ ลดอาการส่ายและค้างขอบ",
+	"ออโต้ตกปลา (v5)",
+	"เหวี่ยงเบ็ด 100% และล็อกตัวปลาอัตโนมัติ",
 	false,
 	function(on)
 		AUTO_FISH = on
 		if not AUTO_FISH then
 			resetReelInput()
 		end
+	end
+)
+
+createSwitchCard(
+	"gold",
+	"ใช้เบ็ดทองก่อน (Auto Gold)",
+	"มีเบ็ดทองให้เก็บเบ็ดธรรมดาแล้วใช้ทอง หมดค่อยสลับกลับ",
+	true,
+	function(on)
+		ROD_CONFIG.PREFER_GOLD = on
 	end
 )
 
@@ -483,7 +573,7 @@ createSwitchCard(
 createSwitchCard(
 	"rod",
 	"ออโต้รับเบ็ดฟรี",
-	"กดรับเบ็ด FishingRod และหยิบถือให้อัตโนมัติ",
+	"ไม่มีเบ็ดธรรมดาในตัวให้กดรับฟรีและหยิบถืออัตโนมัติ",
 	true,
 	function(on)
 		AUTO_ROD = on
@@ -498,7 +588,7 @@ statusPage.Visible = false
 statusPage.Parent = contentArea
 
 local infoBox = Instance.new("Frame")
-infoBox.Size = UDim2.new(1, 0, 0, 114)
+infoBox.Size = UDim2.new(1, 0, 0, 134)
 infoBox.BackgroundColor3 = Color3.fromRGB(24, 29, 41)
 infoBox.Parent = statusPage
 Instance.new("UICorner", infoBox).CornerRadius = UDim.new(0, 9)
@@ -507,7 +597,7 @@ local infoLbl = Instance.new("TextLabel")
 infoLbl.Size = UDim2.new(1, -24, 1, -16)
 infoLbl.Position = UDim2.fromOffset(12, 8)
 infoLbl.BackgroundTransparency = 1
-infoLbl.Text = "สถานะ: Idle\nจับได้ทั้งหมด: 0 ตัว\nปิง: -- ms\nอินพุตดึงปลา: -"
+infoLbl.Text = "สถานะ: Idle\nเบ็ดที่ใช้อยู่: -\nจับได้ทั้งหมด: 0 ตัว\nปิง: -- ms\nอินพุตดึงปลา: -"
 infoLbl.TextColor3 = Color3.fromRGB(220, 228, 245)
 infoLbl.Font = Enum.Font.GothamMedium
 infoLbl.TextSize = 13
@@ -517,7 +607,7 @@ infoLbl.Parent = infoBox
 
 local sellNowBtn = Instance.new("TextButton")
 sellNowBtn.Size = UDim2.new(1, 0, 0, 42)
-sellNowBtn.Position = UDim2.fromOffset(0, 126)
+sellNowBtn.Position = UDim2.fromOffset(0, 146)
 sellNowBtn.BackgroundColor3 = Color3.fromRGB(45, 115, 215)
 sellNowBtn.Text = "ขายปลาทั้งหมดตอนนี้"
 sellNowBtn.TextColor3 = Color3.new(1, 1, 1)
@@ -560,7 +650,7 @@ local isOpen = true
 local function toggleWindow()
 	isOpen = not isOpen
 	main.Visible = true
-	local goalSize = isOpen and UDim2.fromOffset(540, 310) or UDim2.fromOffset(540, 0)
+	local goalSize = isOpen and UDim2.fromOffset(540, 326) or UDim2.fromOffset(540, 0)
 	local tw = TweenService:Create(main, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
 		Size = goalSize
 	})
@@ -585,8 +675,9 @@ task.spawn(function()
 	while gui.Parent do
 		local pingMs = math.round(getPing() * 1000)
 		local holdTxt = (lastReelState == nil) and "-" or (lastReelState and "กดค้าง (True)" or "ปล่อย (False)")
-		infoLbl.Text = ("สถานะ: %s\nจับได้ทั้งหมด: %d ตัว\nปิง: %d ms\nอินพุตดึงปลา: %s"):format(
+		infoLbl.Text = ("สถานะ: %s\nเบ็ดที่ใช้อยู่: %s\nจับได้ทั้งหมด: %d ตัว\nปิง: %d ms\nอินพุตดึงปลา: %s"):format(
 			tostring(FishingController.state.phase),
+			activeRodName,
 			caughtCount,
 			pingMs,
 			holdTxt
@@ -594,3 +685,5 @@ task.spawn(function()
 		task.wait(0.25)
 	end
 end)
+
+
