@@ -5,7 +5,7 @@
 
 local REZERO_CONFIG = {
     HubName = "REZERØ HUB",
-    SubTitle = "REZERØ HUB | Keyless Edition",
+    SubTitle = "REZERØ HUB",
     CreditTitle = "ผู้พัฒนา: REZERØ HUB",
     CreditBadge = "REZERØ HUB",
     Discord = "https://discord.gg/rezerohub", -- ใส่ลิงก์ดิสคอร์ดของคุณตรงนี้
