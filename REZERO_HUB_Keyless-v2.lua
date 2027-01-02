@@ -3628,26 +3628,39 @@ end
 if wantClimb or slopeOrLipAhead or slowWin then
 pulseWalkJump()
 end
+local dodgingCroc = false
 if Travel.shouldAvoidCrocs() then
-local cPos, cDist = Travel.findNearestCroc(r.Position, 42)
+local cPos, cDist = Travel.findNearestCroc(r.Position, 64)
 if cPos then
+dodgingCroc = true
 h.WalkSpeed = math.max(h.WalkSpeed, 26)
 local away = Vector3.new(r.Position.X - cPos.X, 0, r.Position.Z - cPos.Z)
 local awayU = away.Magnitude > 0.2 and away.Unit or Vector3.new(0, 0, 1)
 local toWp = Vector3.new(wp.Position.X - r.Position.X, 0, wp.Position.Z - r.Position.Z)
 local perp = Vector3.new(-awayU.Z, 0, awayU.X)
 if toWp.Magnitude > 0.5 and perp:Dot(toWp.Unit) < 0 then perp = -perp end
-local escDir = (cDist < 24) and (awayU * 0.75 + perp * 0.65).Unit or (perp * 0.80 + awayU * 0.35).Unit
-local escDest = r.Position + escDir * 22
+local escDir = (cDist < 38) and (awayU * 0.78 + perp * 0.62).Unit or (perp * 0.75 + awayU * 0.45).Unit
+local rcEsc = RaycastParams.new()
+rcEsc.FilterType = Enum.RaycastFilterType.Exclude
+rcEsc.RespectCanCollide = true
+rcEsc.IgnoreWater = true
+rcEsc.FilterDescendantsInstances = { S.char() }
+local hEsc = workspace:Raycast(r.Position + Vector3.new(0, 1.5, 0), escDir * 14, rcEsc)
+if hEsc and hEsc.Instance and hEsc.Instance.CanCollide and hEsc.Normal.Y < 0.6 then
+local altDir = (cDist < 38) and (awayU * 0.78 - perp * 0.62).Unit or (-perp * 0.75 + awayU * 0.45).Unit
+escDir = altDir
+end
+local escDest = r.Position + escDir * 28
 activeWalkTarget = escDest
 activeWalkUntil = math.huge
 h:MoveTo(escDest)
-if cDist < 19 then pulseWalkJump() end
+lastMoveAt = now
+if cDist < 28 then pulseWalkJump() end
 end
 end
 if Vector3.new(r.Position.X - lastP.X, 0, r.Position.Z - lastP.Z).Magnitude > 1.10 and flatWp < lastBestWpDist + 0.5 then
 lastP = r.Position; lastPT = now; stalls = 0
-elseif now - lastPT > (inCaveWalk and 0.95 or 1.10) then
+elseif not dodgingCroc and now - lastPT > (inCaveWalk and 0.70 or 0.75) then
 stalls = stalls + 1
 pulseWalkJump()
 h:MoveTo(wp.Position)
@@ -4094,7 +4107,7 @@ local function isTownClutter(inst, baseG)
 if not inst or inst:IsA("Terrain") then return false end
 if noclipOrig[inst] == true then return true end
 if not inst.CanCollide or inst.Transparency >= 0.65 then return true end
-if horseModel and isHorseNoclipObstacle(inst, horseModel, baseG, nil) then return true end
+if horseModel and S.Cfg.HorseNoclip == true and isHorseNoclipObstacle(inst, horseModel, baseG, nil) then return true end
 local cf = inst.CFrame
 local sz = inst.Size
 local halfY = 0.5 * (math.abs(cf.RightVector.Y) * sz.X + math.abs(cf.UpVector.Y) * sz.Y + math.abs(cf.LookVector.Y) * sz.Z)
@@ -4118,7 +4131,7 @@ local sideDir = Vector3.new(-uDir.Z, 0, uDir.X)
 local bestHit = nil
 local baseG = originPos.Y - preRideH
 for _, gOff in ipairs({ 1.5, 3.0, 4.3, 5.6, 6.8 }) do
-for _, lat in ipairs({ 0, -2.2, 2.2 }) do
+for _, lat in ipairs({ 0, -2.6, 2.6 }) do
 local origin = Vector3.new(originPos.X, baseG + gOff, originPos.Z) + sideDir * lat
 local rh = workspace:Raycast(origin, uDir * range, obsRC)
 if rh and rh.Instance and rh.Instance.CanCollide and not rh.Instance:IsA("Terrain") and (rh.Normal.Y < 0.58 or gOff >= 4.2) and not isTownClutter(rh.Instance, baseG) then
@@ -4493,20 +4506,31 @@ end
 end
 local stepDir = wpDelta.Magnitude > 0.1 and wpDelta.Unit or Vector3.zero
 local rawStepDir = stepDir
+local crocDodgingNow = false
 if Travel.shouldAvoidCrocs() and flatGoal.Magnitude > stopDist + 6 then
-local cPos, cDist = Travel.findNearestCroc(curPos, 52)
+local cPos, cDist = Travel.findNearestCroc(curPos, 78)
 if cPos then
+crocDodgingNow = true
 local away = Vector3.new(curPos.X - cPos.X, 0, curPos.Z - cPos.Z)
 local awayU = away.Magnitude > 0.2 and away.Unit or Vector3.new(0, 0, 1)
 local perp = Vector3.new(-awayU.Z, 0, awayU.X)
 if rawStepDir.Magnitude > 0.1 and perp:Dot(rawStepDir) < 0 then perp = -perp end
-local dodge = (cDist < 26) and (awayU * 0.72 + perp * 0.69).Unit or (rawStepDir * 0.42 + perp * 0.68 + awayU * 0.35).Unit
+local dodgeA = (cDist < 42) and (awayU * 0.78 + perp * 0.62).Unit or (perp * 0.72 + awayU * 0.48 + rawStepDir * 0.25).Unit
+local dodgeB = (cDist < 42) and (awayU * 0.78 - perp * 0.62).Unit or (-perp * 0.72 + awayU * 0.48 + rawStepDir * 0.25).Unit
+local dodge = dodgeA
+if rayBlocked(curPos, dodgeA, 22) or isSlopeBlocked(curPos, dodgeA, 20) then
+if not rayBlocked(curPos, dodgeB, 22) and not isSlopeBlocked(curPos, dodgeB, 20) then
+dodge = dodgeB
+elseif not rayBlocked(curPos, awayU, 18) then
+dodge = awayU
+end
+end
 if dodge.Magnitude > 0.05 then
 stepDir = dodge
-bypassDir = dodge; bypassUntil = tick() + 0.40
+bypassDir = dodge; bypassUntil = tick() + 0.85
 end
 h.WalkSpeed = math.max(h.WalkSpeed, 26)
-if cDist < 20 and not isRideMode then pcall(function() h.Jump = true end) end
+if cDist < 28 and not isRideMode then pcall(function() h.Jump = true end) end
 end
 end
 if S.Cfg.AvoidPlayers and flatGoal.Magnitude > 220 and stepDir.Magnitude > 0.05 then
@@ -4544,18 +4568,18 @@ local streamPt = curPos + stepDir * math.min(220, flatGoal.Magnitude)
 task.spawn(function() pcall(function() lp:RequestStreamAroundAsync(streamPt, 1.5) end) end)
 end
 obsRC.FilterDescendantsInstances = buildExclude()
-if tick() < bypassUntil and bypassDir then
-local antiCircleFail = (rawStepDir.Magnitude > 0.05 and bypassDir:Dot(rawStepDir) < -0.15 and flatGoal.Magnitude > bestGoalDist + 10)
-if antiCircleFail or (rawStepDir.Magnitude > 0.05 and not rayBlocked(curPos, rawStepDir, 22) and not isSlopeBlocked(curPos, rawStepDir, 20) and (allowWater or not (probeOpenWaterY(curPos + rawStepDir * 14) and probeOpenWaterY(curPos + rawStepDir * 36)))) then
+if not crocDodgingNow and tick() < bypassUntil and bypassDir then
+local antiCircleFail = (rawStepDir.Magnitude > 0.05 and bypassDir:Dot(rawStepDir) < -0.15 and flatGoal.Magnitude > bestGoalDist + 14)
+if antiCircleFail or (rawStepDir.Magnitude > 0.05 and not rayBlocked(curPos, rawStepDir, 30) and not isSlopeBlocked(curPos, rawStepDir, 28) and (allowWater or not (probeOpenWaterY(curPos + rawStepDir * 14) and probeOpenWaterY(curPos + rawStepDir * 36)))) then
 bypassDir = nil; bypassUntil = 0
-elseif not rayBlocked(curPos, bypassDir, 14) and not isSlopeBlocked(curPos, bypassDir, 14) then
+elseif not rayBlocked(curPos, bypassDir, 16) and not isSlopeBlocked(curPos, bypassDir, 16) then
 stepDir = bypassDir
 else
 bypassDir = nil; bypassUntil = 0
 end
 end
 if stepDir.Magnitude > 0.05 then
-local blkR = rayBlocked(curPos, stepDir, 22) or isSlopeBlocked(curPos, stepDir, 20)
+local blkR = rayBlocked(curPos, stepDir, 30) or isSlopeBlocked(curPos, stepDir, 28)
 if not blkR and not allowWater and not probeOpenWaterY(curPos) then
 local wNear = probeOpenWaterY(curPos + stepDir * 14)
 local wFar = wNear and probeOpenWaterY(curPos + stepDir * 38) or nil
@@ -4577,7 +4601,7 @@ if blkR then
 local fDir, fSgn = pickOpenFanDir(curPos, rawStepDir.Magnitude > 0.05 and rawStepDir or stepDir, 28, bypassSign)
 if fDir and (blkR.Distance > 5.5 or (not rayBlocked(curPos, fDir, 16) and not isSlopeBlocked(curPos, fDir, 16))) then
 bypassSign = fSgn; stepDir = fDir
-bypassDir = fDir; bypassUntil = tick() + 0.48
+bypassDir = fDir; bypassUntil = tick() + 0.80
 else
 local tang, nf = slideAlongNormal(stepDir, blkR.Normal)
 if tang and not rayBlocked(curPos, tang, 14) and not isSlopeBlocked(curPos, tang, 14) then
@@ -4585,7 +4609,7 @@ stepDir = (tang + nf * 0.35).Unit
 bypassDir = stepDir; bypassUntil = tick() + 0.45
 elseif fDir then
 bypassSign = fSgn; stepDir = fDir
-bypassDir = fDir; bypassUntil = tick() + 0.48
+bypassDir = fDir; bypassUntil = tick() + 0.80
 end
 end
 end
@@ -4644,7 +4668,7 @@ if tick() - lastHorseJumpAt >= 0.42 then
 lastHorseJumpAt = tick()
 pcall(function() h.Jump = true end)
 end
-if horseStallCount == 2 and flatGoal.Magnitude > stopDist + 12 then
+if (horseStallCount == 1 or horseStallCount == 2) and flatGoal.Magnitude > stopDist + 12 then
 local segT = (Vector3.new(curWp.X - curPos.X, 0, curWp.Z - curPos.Z).Magnitude <= 120) and curWp or (curPos + flatGoal.Unit * 110)
 local sGy = Travel.groundY(segT, curPos.Y, curPos.Y, false)
 local detPath = PathfindingService:CreatePath({ AgentRadius = 3.2, AgentHeight = 6, AgentCanJump = true, WaypointSpacing = 8 })
@@ -4660,7 +4684,7 @@ bypassDir = nil; bypassUntil = 0
 end
 end
 end
-if (horseStallCount >= 5 or tick() - lastProgT >= 4.2) and flatGoal.Magnitude > stopDist + 10 then
+if (horseStallCount >= 3 or tick() - lastProgT >= 3.2) and flatGoal.Magnitude > stopDist + 10 then
 horseStallCount = 0
 bypassDir = nil; bypassUntil = 0
 local curOverWater = probeOpenWaterY(curPos) ~= nil
