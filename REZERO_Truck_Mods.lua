@@ -1,5 +1,12 @@
 -- ==========================================================
--- REZERO HUB | Truck Mods + No Traffic Hit (Standalone)
+-- REZERO HUB | Truck Mods v3
+-- Features:
+--   + Infinite Fuel (น้ำมันไม่มีหมด + ไม่ดับกลางทาง)
+--   + Auto Take Best Jobs (รับเคสจ่ายสูงสุดเต็มคันอัตโนมัติ)
+--   + TP to Delivery Bay (วาร์ปส่งของจุดปลายทาง / แท็กซี่)
+--   + Auto Claim Timed Rewards (เก็บเงินรางวัลออนไลน์อัตโนมัติ)
+--   + No Crash / Cargo Damage + Ghost Body + No Traffic Hit
+--   + Full Vehicle Mods (Speed, Torque, Grip, Brakes, Anti-Flip, No Overheat, Fast Shift)
 -- Compatible: Mobile & PC Executors
 -- ==========================================================
 
@@ -7,7 +14,6 @@ if not game:IsLoaded() then
     pcall(function() game.Loaded:Wait() end)
 end
 
--- Cleanup previous instance if re-executed
 if type(_G.__REZERO_TRUCK_STOP) == "function" then
     pcall(_G.__REZERO_TRUCK_STOP)
     task.wait(0.05)
@@ -15,6 +21,7 @@ end
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local lp = Players.LocalPlayer
@@ -25,7 +32,11 @@ local lp = Players.LocalPlayer
 local Alive = true
 local Conns = {}
 local Cfg = {
-    NoTrafficHit = true,
+    InfFuel = true,          -- น้ำมันไม่มีหมด
+    AutoClaimRewards = true, -- เก็บรางวัลออนไลน์อัตโนมัติ
+    NoCrashDamage = true,    -- ชนอะไรรถและของไม่พัง
+    GhostBody = true,        -- ขับทะลุกำแพง/รั้ว
+    NoTrafficHit = true,     -- ทะลุรถ AI
     ModsEnabled = true,
     MaxSpeedKmh = 260,
     MaxReverseKmh = 45,
@@ -43,45 +54,139 @@ local function track(conn)
 end
 
 -- ==========================================================
--- 1. NO TRAFFIC HIT (3-LAYER)
+-- MODULE REFERENCES
 -- ==========================================================
-local function applyRoadGhost(truck)
-    if not truck or not truck:IsA("Model") then return end
-    if truck:GetAttribute("OwnerUserId") == lp.UserId then
-        pcall(function()
-            truck:SetAttribute("RoadGhost", Cfg.NoTrafficHit and true or nil)
-        end)
-    end
-end
+local Shared = ReplicatedStorage:WaitForChild("Shared", 15)
+local VehicleFolder = Shared and Shared:WaitForChild("Vehicle", 15)
+local JobsFolder = Shared and Shared:WaitForChild("Jobs", 15)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 15)
 
-local function refreshAllTrucksGhost()
+local okTC, TruckConfig = pcall(function() return require(VehicleFolder:WaitForChild("TruckConfig", 10)) end)
+local okET, EngineTemp = pcall(function() return require(VehicleFolder:WaitForChild("EngineTemperature", 10)) end)
+local okVD, VehicleDamage = pcall(function() return require(Shared:WaitForChild("VehicleDamageConfig", 10)) end)
+local okCC, CargoConfig = pcall(function() return require(JobsFolder:WaitForChild("CargoConfig", 10)) end)
+local okDP, Depots = pcall(function() return require(JobsFolder:WaitForChild("Depots", 10)) end)
+
+local ps = lp:WaitForChild("PlayerScripts", 15)
+local clientF = ps and ps:FindFirstChild("Client")
+local okCS, ContractsState = pcall(function() return clientF and require(clientF:WaitForChild("ContractsState", 5)) end)
+local okTRS, TimedRewardsState = pcall(function() return clientF and require(clientF:WaitForChild("TimedRewardsState", 5)) end)
+
+-- ==========================================================
+-- COLLISION & TRUCK HELPERS
+-- ==========================================================
+local OrigTruckCollide = setmetatable({}, { __mode = "k" })
+local OrigWorldCollide = setmetatable({}, { __mode = "k" })
+
+local function getMyTruck()
     local tf = Workspace:FindFirstChild("Trucks")
-    if not tf then return end
+    if not tf then return nil end
     for _, t in ipairs(tf:GetChildren()) do
-        applyRoadGhost(t)
+        if t:IsA("Model") and t:GetAttribute("OwnerUserId") == lp.UserId then
+            return t
+        end
     end
+    return nil
 end
 
-local function disableWreckCollision(obj)
-    if not Cfg.NoTrafficHit then return end
-    if obj:IsA("BasePart") then
-        obj.CanCollide = false
+local function setPartNoCollide(part, storeTbl, enableNoCollide)
+    if not part or not part:IsA("BasePart") then return end
+    if enableNoCollide then
+        if storeTbl[part] == nil then
+            storeTbl[part] = part.CanCollide
+        end
+        if part.CanCollide then
+            part.CanCollide = false
+        end
     else
-        for _, p in ipairs(obj:GetDescendants()) do
-            if p:IsA("BasePart") then
-                p.CanCollide = false
-            end
+        local orig = storeTbl[part]
+        if orig ~= nil then
+            part.CanCollide = orig
+            storeTbl[part] = nil
         end
     end
 end
 
+local function applyModelNoCollide(model, storeTbl, enableNoCollide)
+    if not model then return end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("BasePart") then
+            setPartNoCollide(d, storeTbl, enableNoCollide)
+        end
+    end
+end
+
+local function refillTruckFuelLocal(truck)
+    if not truck or not Cfg.InfFuel then return end
+    pcall(function()
+        local tankL = tonumber(truck:GetAttribute("FuelTankL")) or 500
+        if (tonumber(truck:GetAttribute("Fuel")) or 0) < 0.99 then
+            truck:SetAttribute("Fuel", 1)
+        end
+        if (tonumber(truck:GetAttribute("FuelL")) or 0) < tankL then
+            truck:SetAttribute("FuelL", tankL)
+        end
+        if Cfg.NoCrashDamage and (tonumber(truck:GetAttribute("VehicleCondition")) or 100) < 100 then
+            truck:SetAttribute("VehicleCondition", 100)
+        end
+    end)
+end
+
+local function applyTruckProtections(truck)
+    if not truck or not truck:IsA("Model") then return end
+    local isMine = (truck:GetAttribute("OwnerUserId") == lp.UserId)
+    if isMine then
+        pcall(function()
+            truck:SetAttribute("RoadGhost", (Cfg.NoTrafficHit or Cfg.NoCrashDamage) and true or nil)
+        end)
+        refillTruckFuelLocal(truck)
+        applyModelNoCollide(truck, OrigTruckCollide, Cfg.NoCrashDamage and Cfg.GhostBody)
+    else
+        applyModelNoCollide(truck, OrigWorldCollide, Cfg.NoCrashDamage)
+    end
+end
+
+local function refreshAllTrucks()
+    local tf = Workspace:FindFirstChild("Trucks")
+    if not tf then return end
+    for _, t in ipairs(tf:GetChildren()) do
+        applyTruckProtections(t)
+    end
+end
+
+local function refreshRoadFurniture()
+    local worldF = Workspace:FindFirstChild("World")
+    local rf = worldF and worldF:FindFirstChild("RoadFurniture")
+    if rf then
+        applyModelNoCollide(rf, OrigWorldCollide, Cfg.NoCrashDamage)
+    end
+    local wf = Workspace:FindFirstChild("TrafficWrecks")
+    if wf then
+        applyModelNoCollide(wf, OrigWorldCollide, Cfg.NoTrafficHit or Cfg.NoCrashDamage)
+    end
+end
+
+-- Watch Trucks, Wrecks, RoadFurniture
 task.spawn(function()
     local tf = Workspace:WaitForChild("Trucks", 15)
     if tf and Alive then
-        refreshAllTrucksGhost()
+        refreshAllTrucks()
         track(tf.ChildAdded:Connect(function(t)
-            task.wait(0.15)
-            if Alive then applyRoadGhost(t) end
+            task.wait(0.2)
+            if Alive then applyTruckProtections(t) end
+        end))
+        track(tf.DescendantAdded:Connect(function(d)
+            if not Alive or not d:IsA("BasePart") then return end
+            local m = d:FindFirstAncestorOfClass("Model")
+            if m and m.Parent == tf then
+                if m:GetAttribute("OwnerUserId") == lp.UserId then
+                    if Cfg.NoCrashDamage and Cfg.GhostBody then
+                        setPartNoCollide(d, OrigTruckCollide, true)
+                    end
+                elseif Cfg.NoCrashDamage then
+                    setPartNoCollide(d, OrigWorldCollide, true)
+                end
+            end
         end))
     end
 end)
@@ -89,67 +194,326 @@ end)
 task.spawn(function()
     local wf = Workspace:FindFirstChild("TrafficWrecks") or Workspace:WaitForChild("TrafficWrecks", 15)
     if wf and Alive then
-        for _, w in ipairs(wf:GetChildren()) do
-            disableWreckCollision(w)
-        end
+        applyModelNoCollide(wf, OrigWorldCollide, Cfg.NoTrafficHit or Cfg.NoCrashDamage)
         track(wf.DescendantAdded:Connect(function(d)
-            if Alive and Cfg.NoTrafficHit and d:IsA("BasePart") then
-                d.CanCollide = false
+            if Alive and (Cfg.NoTrafficHit or Cfg.NoCrashDamage) and d:IsA("BasePart") then
+                setPartNoCollide(d, OrigWorldCollide, true)
             end
         end))
     end
 end)
 
--- Layer 2: Block TrafficHit / TrafficRest remotes
-if not _G.__REZERO_TRAFFIC_HOOKED then
-    local okHook = pcall(function()
+task.spawn(function()
+    local worldF = Workspace:WaitForChild("World", 15)
+    local rf = worldF and worldF:WaitForChild("RoadFurniture", 15)
+    if rf and Alive then
+        applyModelNoCollide(rf, OrigWorldCollide, Cfg.NoCrashDamage)
+        track(rf.DescendantAdded:Connect(function(d)
+            if Alive and Cfg.NoCrashDamage and d:IsA("BasePart") then
+                setPartNoCollide(d, OrigWorldCollide, true)
+            end
+        end))
+    end
+end)
+
+-- ==========================================================
+-- NAMECALL HOOK: INFINITE FUEL + BLOCK CRASH/TRAFFIC REMOTES
+-- ==========================================================
+_G.__REZERO_INF_FUEL = Cfg.InfFuel
+_G.__REZERO_NO_TRAFFIC_HIT = Cfg.NoTrafficHit
+_G.__REZERO_NO_CRASH_DMG = Cfg.NoCrashDamage
+
+if not _G.__REZERO_NAMECALL_V3 then
+    pcall(function()
         if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
             local wrap = typeof(newcclosure) == "function" and newcclosure or function(f) return f end
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-                if _G.__REZERO_NO_TRAFFIC_HIT and (typeof(checkcaller) ~= "function" or not checkcaller()) then
+                if typeof(checkcaller) ~= "function" or not checkcaller() then
                     local method = getnamecallmethod()
                     if method == "FireServer" and typeof(self) == "Instance" then
                         local n = self.Name
-                        if n == "TrafficHit" or n == "TrafficRest" then
+                        if _G.__REZERO_NO_TRAFFIC_HIT and (n == "TrafficHit" or n == "TrafficRest") then
                             return nil
+                        end
+                        if _G.__REZERO_NO_CRASH_DMG and (n == "PropHit" or n == "TruckCrashDiag") then
+                            return nil
+                        end
+                    elseif method == "GetAttribute" and typeof(self) == "Instance" and self:IsA("Model") then
+                        local attr = select(1, ...)
+                        if attr == "Fuel" or attr == "FuelL" or attr == "VehicleCondition" then
+                            local parent = self.Parent
+                            if parent and parent.Name == "Trucks" then
+                                local owner = oldNamecall(self, "OwnerUserId")
+                                if owner == lp.UserId then
+                                    if _G.__REZERO_INF_FUEL and attr == "Fuel" then
+                                        return 1
+                                    elseif _G.__REZERO_INF_FUEL and attr == "FuelL" then
+                                        return oldNamecall(self, "FuelTankL") or 500
+                                    elseif _G.__REZERO_NO_CRASH_DMG and attr == "VehicleCondition" then
+                                        return 100
+                                    end
+                                end
+                            end
                         end
                     end
                 end
                 return oldNamecall(self, ...)
             end))
-            _G.__REZERO_TRAFFIC_HOOKED = true
+            _G.__REZERO_NAMECALL_V3 = true
         end
     end)
-    if not okHook then
-        warn("[REZERO] hookmetamethod not supported on this executor (Layer 1 RoadGhost still active)")
+end
+
+-- Heartbeat: Keep Fuel full locally + Anti-Sudden-Decel Guard
+local lastSafeVel = nil
+local lastVelTruck = nil
+local lastFuelSync = 0
+
+track(RunService.Heartbeat:Connect(function(dt)
+    if not Alive then return end
+    local truck = getMyTruck()
+    if not truck then
+        lastSafeVel = nil
+        lastVelTruck = nil
+        return
+    end
+
+    -- Local attribute refill fallback (works even if executor has no hookmetamethod)
+    local now = os.clock()
+    if now - lastFuelSync >= 0.25 then
+        lastFuelSync = now
+        refillTruckFuelLocal(truck)
+    end
+
+    if not Cfg.NoCrashDamage or dt <= 0 or dt > 0.25 then
+        lastSafeVel = nil
+        return
+    end
+
+    local ch = truck:FindFirstChild("Chassis") or truck.PrimaryPart
+    if not ch or ch.Anchored then
+        lastSafeVel = nil
+        lastVelTruck = nil
+        return
+    end
+    if lastVelTruck ~= truck then
+        lastVelTruck = truck
+        lastSafeVel = ch.AssemblyLinearVelocity
+        return
+    end
+
+    local curV = ch.AssemblyLinearVelocity
+    if lastSafeVel then
+        local prevH = Vector3.new(lastSafeVel.X, 0, lastSafeVel.Z)
+        local curH = Vector3.new(curV.X, 0, curV.Z)
+        local drop = (curH - prevH).Magnitude
+        local maxSafeDrop = math.max(18, 85 * dt)
+        if prevH.Magnitude > 12 and drop > maxSafeDrop then
+            local clampedH = prevH + (curH - prevH).Unit * maxSafeDrop
+            ch.AssemblyLinearVelocity = Vector3.new(clampedH.X, math.clamp(curV.Y, -22, 18), clampedH.Z)
+            curV = ch.AssemblyLinearVelocity
+        end
+        if lastSafeVel.Y < -28 and (curV.Y - lastSafeVel.Y) > 20 then
+            ch.AssemblyLinearVelocity = Vector3.new(curV.X, lastSafeVel.Y + 14, curV.Z)
+            curV = ch.AssemblyLinearVelocity
+        end
+    end
+    lastSafeVel = curV
+end))
+
+-- ==========================================================
+-- 2. FAST MONEY HELPERS (AUTO TIMED REWARDS + BEST JOBS + TP DELIVERY)
+-- ==========================================================
+local statusText = "Ready"
+local statusLabel = nil
+local function setStatus(msg)
+    statusText = tostring(msg)
+    if statusLabel and statusLabel.Parent then
+        statusLabel.Text = "Status: " .. statusText
     end
 end
-_G.__REZERO_NO_TRAFFIC_HIT = Cfg.NoTrafficHit
+
+-- Auto Claim Timed Rewards loop
+task.spawn(function()
+    while Alive do
+        task.wait(3)
+        if Alive and Cfg.AutoClaimRewards and okTRS and type(TimedRewardsState) == "table" then
+            local claimRem = Remotes and Remotes:FindFirstChild("ClaimTimedReward")
+            if claimRem then
+                for tier = 1, 15 do
+                    if not Alive or not Cfg.AutoClaimRewards then break end
+                    local okR, isReady = pcall(TimedRewardsState.isReady, tier)
+                    local okC, isClaimed = pcall(TimedRewardsState.isClaimed, tier)
+                    if okR and isReady and okC and not isClaimed then
+                        local okInv, res = pcall(function() return claimRem:InvokeServer(tier) end)
+                        if okInv and type(res) == "table" and res.success then
+                            pcall(TimedRewardsState.applyClaimResult, res)
+                            setStatus("Claimed Timed Reward #" .. tier)
+                        end
+                        task.wait(0.4)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- Take highest paying contracts (fills truck capacity going to same destination)
+local function takeBestContracts()
+    if not (okCS and type(ContractsState) == "table") then
+        setStatus("ContractsState not found")
+        return
+    end
+    local jobTake = Remotes and Remotes:FindFirstChild("JobTake")
+    if not jobTake then
+        setStatus("JobTake remote not found")
+        return
+    end
+
+    pcall(ContractsState.fetch)
+    task.wait(0.35)
+
+    local board = ContractsState.board
+    if type(board) ~= "table" or #board == 0 then
+        setStatus("No jobs on board (go to a depot first)")
+        return
+    end
+
+    -- Group takeable jobs by destination town to maximize total payout per trip
+    local byDest = {}
+    for _, job in ipairs(board) do
+        if type(job) == "table" and job.id and job.to then
+            local okCan, can = pcall(ContractsState.canTake, job)
+            if okCan and can then
+                byDest[job.to] = byDest[job.to] or {}
+                table.insert(byDest[job.to], job)
+            end
+        end
+    end
+
+    local cap = tonumber(ContractsState.capKg) or 0
+    local curKg = tonumber(ContractsState.kg) or 0
+    local bestDest, bestScore, bestList = nil, -1, nil
+
+    for dest, list in pairs(byDest) do
+        table.sort(list, function(a, b)
+            return (tonumber(a.pay) or 0) > (tonumber(b.pay) or 0)
+        end)
+        local usedKg = curKg
+        local sumPay = 0
+        local picked = {}
+        for _, j in ipairs(list) do
+            local jkg = tonumber(j.kg) or 0
+            if usedKg + jkg <= cap then
+                usedKg = usedKg + jkg
+                sumPay = sumPay + (tonumber(j.pay) or 0)
+                table.insert(picked, j)
+            end
+        end
+        if sumPay > bestScore and #picked > 0 then
+            bestScore = sumPay
+            bestDest = dest
+            bestList = picked
+        end
+    end
+
+    if not bestList or #bestList == 0 then
+        setStatus("No fitting jobs available")
+        return
+    end
+
+    local taken = 0
+    for _, j in ipairs(bestList) do
+        local okT = pcall(function() return jobTake:InvokeServer(j.id) end)
+        if okT then taken = taken + 1 end
+        task.wait(0.25)
+    end
+    pcall(ContractsState.fetch)
+    setStatus(string.format("Took %d jobs -> %s ($%d)", taken, tostring(bestDest), math.floor(bestScore)))
+end
+
+-- Teleport truck to active delivery bay or taxi stop
+local function tpToDelivery()
+    local truck = getMyTruck()
+    if not truck then
+        setStatus("Spawn a truck first")
+        return
+    end
+    local ch = truck:FindFirstChild("Chassis") or truck.PrimaryPart
+    if not ch then
+        setStatus("Truck Chassis not found")
+        return
+    end
+
+    local targetCF = nil
+    local label = ""
+
+    if okCS and type(ContractsState) == "table" then
+        -- Check active cargo contract
+        local active = ContractsState.active
+        if type(active) == "table" and active.to and okDP and type(Depots) == "table" then
+            local bay = (type(ContractsState.dockBay) == "function" and ContractsState.dockBay()) or 1
+            local okBay, cf = pcall(Depots.bayCFrame, active.to, bay)
+            if okBay and typeof(cf) == "CFrame" then
+                targetCF = cf * CFrame.new(0, 5, 0)
+                label = tostring(active.to) .. " Bay #" .. tostring(bay)
+            else
+                local okDep, dcf = pcall(Depots.depotCFrame, active.to)
+                if okDep and typeof(dcf) == "CFrame" then
+                    targetCF = dcf * CFrame.new(0, 5, 0)
+                    label = tostring(active.to)
+                end
+            end
+        -- Check active taxi ride
+        elseif type(ContractsState.ride) == "table" then
+            local ride = ContractsState.ride
+            local stop = (ride.phase == "dropoff") and ride.destination or ride.pickup
+            if type(stop) == "table" and typeof(stop.position) == "Vector3" then
+                targetCF = CFrame.new(stop.position + Vector3.new(0, 5, 0))
+                label = "Taxi " .. tostring(ride.phase or "stop")
+            end
+        end
+    end
+
+    if not targetCF then
+        setStatus("No active contract/taxi job")
+        return
+    end
+
+    -- Stream destination area first so road floor is loaded before placing truck
+    setStatus("Streaming " .. label .. "...")
+    pcall(function() lp:RequestStreamAroundAsync(targetCF.Position, 3) end)
+    task.wait(0.25)
+
+    lastSafeVel = nil
+    pcall(function()
+        ch.AssemblyLinearVelocity = Vector3.zero
+        ch.AssemblyAngularVelocity = Vector3.zero
+        truck:PivotTo(targetCF)
+        ch.AssemblyLinearVelocity = Vector3.zero
+        ch.AssemblyAngularVelocity = Vector3.zero
+    end)
+    setStatus("TP -> " .. label .. " (Hold brake to unload)")
+end
 
 -- ==========================================================
--- 2. VEHICLE MODS ENGINE (TruckConfig + EngineTemp + Damage)
+-- 3. VEHICLE MODS ENGINE
 -- ==========================================================
-local Shared = ReplicatedStorage:WaitForChild("Shared", 15)
-local VehicleFolder = Shared and Shared:WaitForChild("Vehicle", 15)
-local okTC, TruckConfig = pcall(function() return require(VehicleFolder:WaitForChild("TruckConfig", 10)) end)
-local okET, EngineTemp = pcall(function() return require(VehicleFolder:WaitForChild("EngineTemperature", 10)) end)
-local okVD, VehicleDamage = pcall(function() return require(Shared:WaitForChild("VehicleDamageConfig", 10)) end)
-
 local OriginalTrucks = {}
 local OrigEnginePower = (okET and type(EngineTemp) == "table") and EngineTemp.power or nil
 local OrigDamagePower = (okVD and type(VehicleDamage) == "table") and VehicleDamage.power or nil
+local OrigDamageImpact = (okVD and type(VehicleDamage) == "table") and VehicleDamage.impact or nil
+local OrigDamageLoss = (okVD and type(VehicleDamage) == "table") and VehicleDamage.loss or nil
+local OrigCargoLoss = (okCC and type(CargoConfig) == "table") and CargoConfig.impactLoss or nil
 
 local function deepCopy(t)
     if type(t) ~= "table" then return t end
     local copy = {}
-    for k, v in pairs(t) do
-        copy[k] = deepCopy(v)
-    end
+    for k, v in pairs(t) do copy[k] = deepCopy(v) end
     return copy
 end
 
--- Backup original stats once
 if okTC and type(TruckConfig) == "table" and type(TruckConfig.TRUCKS) == "table" then
     for id, data in pairs(TruckConfig.TRUCKS) do
         OriginalTrucks[id] = {
@@ -167,28 +531,35 @@ if okTC and type(TruckConfig) == "table" and type(TruckConfig.TRUCKS) == "table"
             shiftTime = data.gearbox and data.gearbox.shiftTime or nil,
             minGearTime = data.gearbox and data.gearbox.minGearTime or nil,
             cdA = data.aero and data.aero.cdA or nil,
+            fuelPerKm = data.fuel and data.fuel.perKm or nil,
+            fuelTankL = data.fuel and data.fuel.tankL or nil,
         }
     end
 end
 
-local function applyVehicleMods()
+local function applyAllSettings()
+    _G.__REZERO_INF_FUEL = Cfg.InfFuel
     _G.__REZERO_NO_TRAFFIC_HIT = Cfg.NoTrafficHit
-    refreshAllTrucksGhost()
+    _G.__REZERO_NO_CRASH_DMG = Cfg.NoCrashDamage
+    refreshAllTrucks()
+    refreshRoadFurniture()
 
-    -- Hook / restore EngineTemperature.power & VehicleDamageConfig.power
     if okET and type(EngineTemp) == "table" and OrigEnginePower then
-        if Cfg.ModsEnabled and Cfg.NoOverheat then
-            EngineTemp.power = function() return 1 end
-        else
-            EngineTemp.power = OrigEnginePower
+        EngineTemp.power = (Cfg.ModsEnabled and Cfg.NoOverheat) and (function() return 1 end) or OrigEnginePower
+    end
+    if okVD and type(VehicleDamage) == "table" then
+        if OrigDamagePower then
+            VehicleDamage.power = ((Cfg.ModsEnabled and Cfg.NoOverheat) or Cfg.NoCrashDamage) and (function() return 1 end) or OrigDamagePower
+        end
+        if OrigDamageImpact then
+            VehicleDamage.impact = Cfg.NoCrashDamage and (function() return 0 end) or OrigDamageImpact
+        end
+        if OrigDamageLoss then
+            VehicleDamage.loss = Cfg.NoCrashDamage and (function() return 0 end) or OrigDamageLoss
         end
     end
-    if okVD and type(VehicleDamage) == "table" and OrigDamagePower then
-        if Cfg.ModsEnabled and Cfg.NoOverheat then
-            VehicleDamage.power = function() return 1 end
-        else
-            VehicleDamage.power = OrigDamagePower
-        end
+    if okCC and type(CargoConfig) == "table" and OrigCargoLoss then
+        CargoConfig.impactLoss = Cfg.NoCrashDamage and (function() return 0 end) or OrigCargoLoss
     end
 
     if not (okTC and type(TruckConfig) == "table" and type(TruckConfig.TRUCKS) == "table") then
@@ -198,8 +569,13 @@ local function applyVehicleMods()
     for id, data in pairs(TruckConfig.TRUCKS) do
         local orig = OriginalTrucks[id]
         if orig then
+            -- Fuel config
+            if data.fuel then
+                data.fuel.perKm = Cfg.InfFuel and 0 or orig.fuelPerKm
+                data.fuel.tankL = Cfg.InfFuel and 99999 or orig.fuelTankL
+            end
+
             if not Cfg.ModsEnabled then
-                -- Restore original stats
                 data.maxSpeedKmh = orig.maxSpeedKmh
                 data.maxReverseKmh = orig.maxReverseKmh
                 data.coolingEfficiency = orig.coolingEfficiency
@@ -225,11 +601,9 @@ local function applyVehicleMods()
                     data.aero.cdA = orig.cdA
                 end
             else
-                -- Speed
                 data.maxSpeedKmh = math.max(orig.maxSpeedKmh or 120, Cfg.MaxSpeedKmh)
                 data.maxReverseKmh = math.max(orig.maxReverseKmh or 18, Cfg.MaxReverseKmh)
 
-                -- Engine Torque
                 if data.engine and orig.torqueCurve then
                     local newCurve = {}
                     for i, pt in ipairs(orig.torqueCurve) do
@@ -238,13 +612,9 @@ local function applyVehicleMods()
                     data.engine.torqueCurve = newCurve
                 end
 
-                -- Cooling / No Overheat
                 data.coolingEfficiency = Cfg.NoOverheat and 99 or orig.coolingEfficiency
-
-                -- Anti-Flip
                 data.rollLimitDeg = Cfg.AntiFlip and 8 or orig.rollLimitDeg
 
-                -- Tires / Grip
                 if data.tires then
                     if Cfg.SuperGrip then
                         data.tires.gripLong = math.max((orig.gripLong or 1) * 2.2, 2.4)
@@ -259,7 +629,6 @@ local function applyVehicleMods()
                     end
                 end
 
-                -- Brakes
                 if data.brakes then
                     if Cfg.SuperBrakes then
                         data.brakes.maxDecelG = math.max((orig.maxDecelG or 0.9) * 2.5, 2.4)
@@ -270,7 +639,6 @@ local function applyVehicleMods()
                     end
                 end
 
-                -- Fast Shift & Low Air Drag
                 if data.gearbox then
                     data.gearbox.shiftTime = Cfg.FastShift and 0.04 or orig.shiftTime
                     data.gearbox.minGearTime = Cfg.FastShift and 0.15 or orig.minGearTime
@@ -284,29 +652,26 @@ local function applyVehicleMods()
 end
 
 local function flipMyTruck()
-    local tf = Workspace:FindFirstChild("Trucks")
-    if not tf then return end
-    for _, t in ipairs(tf:GetChildren()) do
-        if t:IsA("Model") and t:GetAttribute("OwnerUserId") == lp.UserId then
-            local ch = t:FindFirstChild("Chassis") or t.PrimaryPart
-            if ch and ch:IsA("BasePart") then
-                local pos = ch.Position + Vector3.new(0, 6, 0)
-                local lv = ch.CFrame.LookVector
-                local flat = Vector3.new(lv.X, 0, lv.Z)
-                if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, -1) end
-                ch.AssemblyLinearVelocity = Vector3.zero
-                ch.AssemblyAngularVelocity = Vector3.zero
-                ch.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
-            end
-            break
-        end
+    local t = getMyTruck()
+    if not t then return end
+    local ch = t:FindFirstChild("Chassis") or t.PrimaryPart
+    if ch and ch:IsA("BasePart") then
+        local pos = ch.Position + Vector3.new(0, 6, 0)
+        local lv = ch.CFrame.LookVector
+        local flat = Vector3.new(lv.X, 0, lv.Z)
+        if flat.Magnitude < 0.05 then flat = Vector3.new(0, 0, -1) end
+        lastSafeVel = nil
+        ch.AssemblyLinearVelocity = Vector3.zero
+        ch.AssemblyAngularVelocity = Vector3.zero
+        ch.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
+        setStatus("Flipped truck upright")
     end
 end
 
-applyVehicleMods()
+applyAllSettings()
 
 -- ==========================================================
--- 3. COMPACT MOBILE + PC GUI
+-- 4. COMPACT MOBILE + PC GUI
 -- ==========================================================
 local function getUiParent()
     local fn = (typeof(gethui) == "function" and gethui) or (typeof(get_hidden_gui) == "function" and get_hidden_gui)
@@ -331,40 +696,32 @@ gui.Parent = uiParent
 
 local main = Instance.new("Frame")
 main.Name = "Main"
-main.Size = UDim2.fromOffset(270, 355)
-main.Position = UDim2.new(0, 18, 0.5, -175)
+main.Size = UDim2.fromOffset(286, 420)
+main.Position = UDim2.new(0, 18, 0.5, -210)
 main.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
 main.BorderSizePixel = 0
 main.Active = true
 main.Parent = gui
 
-local mainCorner = Instance.new("UICorner")
-mainCorner.CornerRadius = UDim.new(0, 12)
-mainCorner.Parent = main
-
-local mainStroke = Instance.new("UIStroke")
+Instance.new("UICorner", main).CornerRadius = UDim.new(0, 12)
+local mainStroke = Instance.new("UIStroke", main)
 mainStroke.Color = Color3.fromRGB(56, 189, 248)
 mainStroke.Thickness = 1.5
 mainStroke.Transparency = 0.25
-mainStroke.Parent = main
 
--- Header (Draggable)
 local header = Instance.new("Frame")
 header.Size = UDim2.new(1, 0, 0, 36)
 header.BackgroundColor3 = Color3.fromRGB(25, 32, 46)
 header.BorderSizePixel = 0
 header.Parent = main
-
-local headerCorner = Instance.new("UICorner")
-headerCorner.CornerRadius = UDim.new(0, 12)
-headerCorner.Parent = header
+Instance.new("UICorner", header).CornerRadius = UDim.new(0, 12)
 
 local title = Instance.new("TextLabel")
 title.Size = UDim2.new(1, -76, 1, 0)
 title.Position = UDim2.fromOffset(12, 0)
 title.BackgroundTransparency = 1
 title.Font = Enum.Font.GothamBold
-title.Text = "REZERO HUB | TRUCK"
+title.Text = "REZERO HUB | TRUCK v3"
 title.TextColor3 = Color3.fromRGB(56, 189, 248)
 title.TextSize = 14
 title.TextXAlignment = Enum.TextXAlignment.Left
@@ -392,9 +749,8 @@ closeBtn.TextSize = 13
 closeBtn.Parent = header
 Instance.new("UICorner", closeBtn).CornerRadius = UDim.new(0, 6)
 
--- Floating restore button when minimized
 local pill = Instance.new("TextButton")
-pill.Size = UDim2.fromOffset(115, 32)
+pill.Size = UDim2.fromOffset(124, 32)
 pill.Position = UDim2.new(0, 18, 0, 80)
 pill.BackgroundColor3 = Color3.fromRGB(18, 22, 32)
 pill.Font = Enum.Font.GothamBold
@@ -408,7 +764,6 @@ local pillStroke = Instance.new("UIStroke", pill)
 pillStroke.Color = Color3.fromRGB(56, 189, 248)
 pillStroke.Thickness = 1.5
 
--- Drag helper (Touch + Mouse)
 local function makeDraggable(handle, target)
     local dragging, dragStart, startPos
     track(handle.InputBegan:Connect(function(inp)
@@ -433,10 +788,21 @@ end
 makeDraggable(header, main)
 makeDraggable(pill, pill)
 
--- Content List
+statusLabel = Instance.new("TextLabel")
+statusLabel.Size = UDim2.new(1, -16, 0, 20)
+statusLabel.Position = UDim2.fromOffset(8, 38)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.Gotham
+statusLabel.Text = "Status: Ready"
+statusLabel.TextColor3 = Color3.fromRGB(148, 163, 184)
+statusLabel.TextSize = 11
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+statusLabel.Parent = main
+
 local body = Instance.new("ScrollingFrame")
-body.Size = UDim2.new(1, -16, 1, -46)
-body.Position = UDim2.fromOffset(8, 42)
+body.Size = UDim2.new(1, -16, 1, -66)
+body.Position = UDim2.fromOffset(8, 60)
 body.BackgroundTransparency = 1
 body.BorderSizePixel = 0
 body.ScrollBarThickness = 4
@@ -488,7 +854,7 @@ local function addToggle(labelText, key)
     row.MouseButton1Click:Connect(function()
         Cfg[key] = not Cfg[key]
         render()
-        applyVehicleMods()
+        applyAllSettings()
     end)
 end
 
@@ -549,16 +915,37 @@ local function addStepper(labelText, key, step, minV, maxV, fmt)
     minus.MouseButton1Click:Connect(function()
         Cfg[key] = math.clamp(math.floor((Cfg[key] - step) * 100 + 0.5) / 100, minV, maxV)
         render()
-        applyVehicleMods()
+        applyAllSettings()
     end)
     plus.MouseButton1Click:Connect(function()
         Cfg[key] = math.clamp(math.floor((Cfg[key] + step) * 100 + 0.5) / 100, minV, maxV)
         render()
-        applyVehicleMods()
+        applyAllSettings()
+    end)
+end
+
+local function addActionButton(labelText, color, cb)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -4, 0, 30)
+    btn.BackgroundColor3 = color
+    btn.Font = Enum.Font.GothamBold
+    btn.Text = labelText
+    btn.TextColor3 = Color3.new(1, 1, 1)
+    btn.TextSize = 12
+    btn.Parent = body
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
+    btn.MouseButton1Click:Connect(function()
+        task.spawn(cb)
     end)
 end
 
 -- Build Controls
+addToggle("Infinite Fuel (น้ำมันไม่มีหมด)", "InfFuel")
+addToggle("Auto Claim Rewards (รับเงินฟรี)", "AutoClaimRewards")
+addActionButton("Take Best-Pay Jobs (รับเคสคุ้มสุด)", Color3.fromRGB(16, 185, 129), takeBestContracts)
+addActionButton("TP to Delivery Bay (วาร์ปส่งของ)", Color3.fromRGB(14, 165, 233), tpToDelivery)
+addToggle("No Crash / Cargo Damage", "NoCrashDamage")
+addToggle("Ghost Body (ทะลุกำแพง/รั้ว)", "GhostBody")
 addToggle("No Traffic Hit (ทะลุรถ AI)", "NoTrafficHit")
 addToggle("Vehicle Mods (เปิด/ปิดทั้งหมด)", "ModsEnabled")
 addStepper("Max Speed", "MaxSpeedKmh", 20, 120, 600, "%d")
@@ -568,19 +955,8 @@ addToggle("Super Brakes (เบรกสั่งได้)", "SuperBrakes")
 addToggle("Anti-Flip (กันรถคว่ำ)", "AntiFlip")
 addToggle("No Overheat + Full Power", "NoOverheat")
 addToggle("Fast Shift + Low Drag", "FastShift")
+addActionButton("Flip / Reset Truck (พลิกรถ)", Color3.fromRGB(37, 99, 235), flipMyTruck)
 
-local flipBtn = Instance.new("TextButton")
-flipBtn.Size = UDim2.new(1, -4, 0, 30)
-flipBtn.BackgroundColor3 = Color3.fromRGB(37, 99, 235)
-flipBtn.Font = Enum.Font.GothamBold
-flipBtn.Text = "Flip / Reset Truck (พลิกรถ)"
-flipBtn.TextColor3 = Color3.new(1, 1, 1)
-flipBtn.TextSize = 12
-flipBtn.Parent = body
-Instance.new("UICorner", flipBtn).CornerRadius = UDim.new(0, 7)
-flipBtn.MouseButton1Click:Connect(flipMyTruck)
-
--- Minimize / Restore / Stop
 minBtn.MouseButton1Click:Connect(function()
     main.Visible = false
     pill.Visible = true
@@ -592,9 +968,13 @@ end)
 
 local function stopAll()
     Alive = false
+    Cfg.InfFuel = false
+    Cfg.AutoClaimRewards = false
     Cfg.NoTrafficHit = false
+    Cfg.NoCrashDamage = false
+    Cfg.GhostBody = false
     Cfg.ModsEnabled = false
-    pcall(applyVehicleMods)
+    pcall(applyAllSettings)
     for _, c in ipairs(Conns) do
         pcall(function() c:Disconnect() end)
     end
@@ -605,4 +985,4 @@ _G.__REZERO_TRUCK_STOP = stopAll
 
 closeBtn.MouseButton1Click:Connect(stopAll)
 
-print("[REZERO HUB] Truck Mods + No Traffic Hit Loaded!")
+print("[REZERO HUB] Truck Mods v3 Loaded!")
