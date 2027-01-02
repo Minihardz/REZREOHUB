@@ -4287,8 +4287,14 @@ if hitSlope and hitSlope.Distance < clr then clr = hitSlope.Distance end
 if clr >= 6.0 then
 local endPos = originPos + d * math.min(clr, 18)
 local endGY = Travel.groundY(endPos, originPos.Y, originPos.Y, false)
-local climbPen = math.max(0, endGY - (originPos.Y - preRideH) - 3) * 0.45
-local sc = clr + d:Dot(wantDir) * 10 + (sg == signA and 2.5 or 0) - climbPen
+local climbPen = math.max(0, endGY - (originPos.Y - preRideH) - 3) * 0.25
+local waterPen = (not allowWater and (probeOpenWaterY(endPos) or probeOpenWaterY(originPos + d * math.min(clr, 32)))) and 85 or 0
+local crocPen = 0
+if Travel.shouldAvoidCrocs() then
+local cpF, cdF = Travel.findNearestCroc(endPos, 72)
+if cpF then crocPen = 140 - cdF end
+end
+local sc = clr + d:Dot(wantDir) * 10 + (sg == signA and 2.5 or 0) - climbPen - waterPen - crocPen
 if sc > bestScore then bestScore = sc; bestD = d; bestSign = sg end
 end
 end
@@ -4508,29 +4514,55 @@ local stepDir = wpDelta.Magnitude > 0.1 and wpDelta.Unit or Vector3.zero
 local rawStepDir = stepDir
 local crocDodgingNow = false
 if Travel.shouldAvoidCrocs() and flatGoal.Magnitude > stopDist + 6 then
-local cPos, cDist = Travel.findNearestCroc(curPos, 78)
+local cPos, cDist = Travel.findNearestCroc(curPos, 82)
 if cPos then
 crocDodgingNow = true
+local gCroc = getNavGrid()
+if gCroc and inMapBounds(gCroc, cPos) and (not S.State._lastCrocReplan or tick() - S.State._lastCrocReplan > 2.2) then
+S.State._lastCrocReplan = tick()
+local cc0, cr0 = worldToCell(gCroc, cPos)
+for dr = -4, 4 do
+for dc = -4, 4 do
+local nc, nr = cc0 + dc, cr0 + dr
+if nc >= 1 and nc <= gCroc.cols and nr >= 1 and nr <= gCroc.rows then
+blocked[(nr - 1) * gCroc.cols + nc] = true
+end
+end
+end
+local newCrocWps = findGridAStar(curPos, gridTarget or goalPos, false, blocked)
+if newCrocWps and #newCrocWps > 0 then
+wps = newCrocWps
+if wpList then
+for i = 2, #wpList do table.insert(wps, wpList[i]) end
+end
+wpIdx = advanceWpsFrom(curPos, wps, isRideMode and 28 or 18)
+end
+end
 local away = Vector3.new(curPos.X - cPos.X, 0, curPos.Z - cPos.Z)
 local awayU = away.Magnitude > 0.2 and away.Unit or Vector3.new(0, 0, 1)
 local perp = Vector3.new(-awayU.Z, 0, awayU.X)
 if rawStepDir.Magnitude > 0.1 and perp:Dot(rawStepDir) < 0 then perp = -perp end
-local dodgeA = (cDist < 42) and (awayU * 0.78 + perp * 0.62).Unit or (perp * 0.72 + awayU * 0.48 + rawStepDir * 0.25).Unit
-local dodgeB = (cDist < 42) and (awayU * 0.78 - perp * 0.62).Unit or (-perp * 0.72 + awayU * 0.48 + rawStepDir * 0.25).Unit
+local dodgeA = (cDist < 48) and (awayU * 0.80 + perp * 0.60).Unit or (perp * 0.72 + awayU * 0.50 + rawStepDir * 0.20).Unit
+local dodgeB = (cDist < 48) and (awayU * 0.80 - perp * 0.60).Unit or (-perp * 0.72 + awayU * 0.50 + rawStepDir * 0.20).Unit
+local function isDryClear(dv)
+return (not rayBlocked(curPos, dv, 22)) and (not isSlopeBlocked(curPos, dv, 20)) and (allowWater or not probeOpenWaterY(curPos + dv * 18))
+end
 local dodge = dodgeA
-if rayBlocked(curPos, dodgeA, 22) or isSlopeBlocked(curPos, dodgeA, 20) then
-if not rayBlocked(curPos, dodgeB, 22) and not isSlopeBlocked(curPos, dodgeB, 20) then
+if not isDryClear(dodgeA) then
+if isDryClear(dodgeB) then
 dodge = dodgeB
-elseif not rayBlocked(curPos, awayU, 18) then
+elseif isDryClear(awayU) then
+dodge = awayU
+elseif not rayBlocked(curPos, awayU, 16) then
 dodge = awayU
 end
 end
 if dodge.Magnitude > 0.05 then
 stepDir = dodge
-bypassDir = dodge; bypassUntil = tick() + 0.85
+bypassDir = dodge; bypassUntil = tick() + 1.25
 end
 h.WalkSpeed = math.max(h.WalkSpeed, 26)
-if cDist < 28 and not isRideMode then pcall(function() h.Jump = true end) end
+if cDist < 30 and not isRideMode then pcall(function() h.Jump = true end) end
 end
 end
 if S.Cfg.AvoidPlayers and flatGoal.Magnitude > 220 and stepDir.Magnitude > 0.05 then
